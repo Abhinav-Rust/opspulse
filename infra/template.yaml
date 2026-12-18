@@ -1,0 +1,216 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: OpsPulse $0-idle serverless backend (Cognito, HTTP API, DynamoDB, S3, EventBridge, Lambda)
+
+Parameters:
+  WorkspaceKeyHeader:
+    Type: String
+    Default: x-opspulse-workspace-key
+    Description: Header name carrying the workspace API key for OTLP ingestion.
+  WorkspaceKey:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Shared workspace API key required by POST /v1/traces. Supplied at deploy time, never stored in code.
+  SsmDocumentAllowlist:
+    Type: String
+    Default: OpsPulse-RestartService,OpsPulse-ClearDiskPressure
+    Description: Comma-separated allowlisted SSM document names for remediation.
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures: [arm64]
+    Timeout: 15
+    MemorySize: 256
+    Tracing: Active
+    Environment:
+      Variables:
+        INCIDENTS_TABLE: !Ref IncidentsTable
+        WORKSPACES_TABLE: !Ref WorkspacesTable
+        AUDIT_TABLE: !Ref AuditLogsTable
+        TELEMETRY_BUCKET: !Ref TelemetryBucket
+        WORKSPACE_KEY_HEADER: !Ref WorkspaceKeyHeader
+        SSM_DOCUMENT_ALLOWLIST: !Ref SsmDocumentAllowlist
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub opspulse-users-${AWS::StackName}
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy: { MinimumLength: 12, RequireLowercase: true, RequireUppercase: true, RequireNumbers: true, RequireSymbols: false }
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{ Name: verified_email, Priority: 1 }]
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub opspulse-web-${AWS::StackName}
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      AllowedOAuthFlowsUserPoolClient: false
+      AccessTokenValidity: 8
+      IdTokenValidity: 8
+      TokenValidityUnits: { AccessToken: hours, IdToken: hours }
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: prod
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowHeaders: [content-type, authorization, !Ref WorkspaceKeyHeader]
+        AllowMethods: [GET, POST, OPTIONS]
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience: [!Ref UserPoolClient]
+
+  ApiHandler:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { EntryPoints: [src/handlers.ts], Target: es2022, Format: esm, OutExtension: { '.js': '.mjs' } }
+    Properties:
+      Handler: handlers.handler
+      CodeUri: ../services/api
+      Description: Serves /health, /api/incidents, /api/metrics, /api/nodes, diagnose, remediate, finops scan.
+      Environment:
+        Variables:
+          WORKSPACE_KEY: !Ref WorkspaceKey
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref IncidentsTable }
+        - DynamoDBReadPolicy: { TableName: !Ref WorkspacesTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref AuditLogsTable }
+        - Statement:
+            Effect: Allow
+            Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+            Resource: !Sub arn:${AWS::Partition}:bedrock:*::foundation-model/*
+        - Statement:
+            Effect: Allow
+            Action: [ssm:SendCommand, ssm:ListCommandInvocations]
+            Resource:
+              - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/OpsPulse-*
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+      Events:
+        Health: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /health, Method: GET, Auth: { Authorizer: NONE } } }
+        ListIncidents: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /api/incidents, Method: GET } }
+        GetMetrics: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /api/metrics, Method: GET } }
+        GetNodes: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /api/nodes, Method: GET } }
+        DiagnoseIncident: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /api/incidents/{id}/diagnose, Method: POST } }
+        RemediateIncident: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /api/incidents/{id}/remediate, Method: POST } }
+        FinOpsScan: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /api/finops/scan, Method: POST } }
+
+  TraceIngestor:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { EntryPoints: [src/trace_ingestor.ts], Target: es2022, Format: esm, OutExtension: { '.js': '.mjs' } }
+    Properties:
+      Handler: trace_ingestor.handler
+      CodeUri: ../services/api
+      Description: Validates workspace key, stores OTLP traces to S3, opens incidents on anomaly.
+      Environment:
+        Variables:
+          WORKSPACE_KEY: !Ref WorkspaceKey
+      Policies:
+        - S3WritePolicy: { BucketName: !Ref TelemetryBucket }
+        - DynamoDBCrudPolicy: { TableName: !Ref IncidentsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref AuditLogsTable }
+      Events:
+        IngestTraces: { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /v1/traces, Method: POST, Auth: { Authorizer: NONE } } }
+
+  AlarmProcessor:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties: { EntryPoints: [src/alarm_processor.ts], Target: es2022, Format: esm, OutExtension: { '.js': '.mjs' } }
+    Properties:
+      Handler: alarm_processor.handler
+      CodeUri: ../services/api
+      Description: Reacts to CloudWatch Alarm state changes; opens incidents and runs allowlisted runbooks.
+      Policies:
+        - DynamoDBCrudPolicy: { TableName: !Ref IncidentsTable }
+        - DynamoDBCrudPolicy: { TableName: !Ref AuditLogsTable }
+        - Statement:
+            Effect: Allow
+            Action: [ssm:SendCommand, ssm:ListCommandInvocations]
+            Resource:
+              - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/OpsPulse-*
+              - !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+
+  CloudWatchAlarmRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub opspulse-cw-alarms-${AWS::StackName}
+      State: ENABLED
+      EventPattern: { source: [aws.cloudwatch], detail-type: [CloudWatch Alarm State Change] }
+      Targets:
+        - Id: AlarmProcessorTarget
+          Arn: !GetAtt AlarmProcessor.Arn
+          RetryPolicy: { MaximumRetryAttempts: 2, MaximumEventAgeInSeconds: 3600 }
+
+  CloudWatchAlarmRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlarmProcessor
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CloudWatchAlarmRule.Arn
+
+  WorkspacesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub opspulse-workspaces-${AWS::StackName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: workspaceKey, AttributeType: S }]
+      KeySchema: [{ AttributeName: workspaceKey, KeyType: HASH }]
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+
+  IncidentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub opspulse-incidents-${AWS::StackName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: id, AttributeType: S }, { AttributeName: createdAt, AttributeType: S }]
+      KeySchema: [{ AttributeName: id, KeyType: HASH }, { AttributeName: createdAt, KeyType: RANGE }]
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+
+  AuditLogsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub opspulse-auditlogs-${AWS::StackName}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: auditId, AttributeType: S }, { AttributeName: timestamp, AttributeType: S }]
+      KeySchema: [{ AttributeName: auditId, KeyType: HASH }, { AttributeName: timestamp, KeyType: RANGE }]
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+
+  TelemetryBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub opspulse-telemetry-${AWS::AccountId}-${AWS::Region}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      VersioningConfiguration: { Status: Enabled }
+      LifecycleConfiguration:
+        Rules: [{ Id: expire-raw-traces, Status: Enabled, Prefix: raw/, ExpirationInDays: 90 }]
+
+Outputs:
+  ApiBaseUrl: { Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/prod' }
+  UserPoolId: { Value: !Ref UserPool }
+  UserPoolClientId: { Value: !Ref UserPoolClient }
+  TelemetryBucketName: { Value: !Ref TelemetryBucket }
+  IncidentsTableName: { Value: !Ref IncidentsTable }

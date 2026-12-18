@@ -1,0 +1,156 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  OpsPulse customer onboarding - zero-trust cross-account IAM role.
+  Deployed in the CUSTOMER's AWS account. Grants the OpsPulse management
+  account sts:AssumeRole access gated by a mandatory ExternalId, with
+  read-only observability/FinOps permissions and a tightly scoped
+  SSM SendCommand allowlist. No credentials are stored anywhere.
+
+Parameters:
+  OpsPulseAccountId:
+    Type: String
+    AllowedPattern: '^[0-9]{12}$'
+    Description: The 12-digit OpsPulse management (trusting) AWS account ID.
+  ExternalId:
+    Type: String
+    MinLength: 12
+    MaxLength: 1224
+    AllowedPattern: '^[\w.,=@:/-]+$'
+    NoEcho: true
+    Description: Shared secret preventing the confused-deputy attack. Never a credential.
+  AllowSsmRunCommand:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Whether to grant the scoped SSM SendCommand permission at all.
+  SsmDocumentPrefix:
+    Type: String
+    Default: OpsPulse-
+    AllowedPattern: '^[A-Za-z0-9_-]+$'
+    Description: Only SSM documents whose name starts with this prefix may be executed.
+  ManagedInstanceTagKey:
+    Type: String
+    Default: OpsPulseManaged
+    Description: Resource tag key that must be present for SSM command targets.
+  ManagedInstanceTagValue:
+    Type: String
+    Default: 'true'
+    Description: Required tag value on EC2 instances targeted by SSM.
+
+Conditions:
+  GrantSsm: !Equals [!Ref AllowSsmRunCommand, 'true']
+
+Resources:
+  OpsPulseCrossAccountRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: OpsPulseCrossAccountRole
+      Description: Zero-trust cross-account access for the OpsPulse platform.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: OpsPulseAssumeWithExternalId
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${OpsPulseAccountId}:root
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+          - Sid: DenyAssumeWithoutExternalId
+            Effect: Deny
+            Principal: { AWS: '*' }
+            Action: sts:AssumeRole
+            Condition:
+              StringNotEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: OpsPulseReadOnlyObservability
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CloudWatchMetricsReadOnly
+                Effect: Allow
+                Action:
+                  - cloudwatch:DescribeAlarms
+                  - cloudwatch:GetMetricData
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:ListMetrics
+                  - cloudwatch:DescribeAlarmHistory
+                Resource: '*'
+              - Sid: CloudWatchLogsReadOnly
+                Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                  - logs:GetLogEvents
+                  - logs:FilterLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
+              - Sid: Ec2ReadOnly
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeInstanceStatus
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeSnapshots
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeImages
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeRegions
+                  - ec2:DescribeTags
+                Resource: '*'
+              - Sid: CostExplorerReadOnly
+                Effect: Allow
+                Action:
+                  - ce:GetCostAndUsage
+                  - ce:GetCostForecast
+                  - ce:GetDimensionValues
+                  - ce:GetReservationCoverage
+                  - ce:GetReservationUtilization
+                  - ce:GetSavingsPlansCoverage
+                  - ce:GetSavingsPlansUtilization
+                  - ce:ListCostCategoryDefinitions
+                Resource: '*'
+              - Sid: FinOpsSupportReadOnly
+                Effect: Allow
+                Action:
+                  - cur:DescribeReportDefinitions
+                  - pricing:GetProducts
+                  - ssm:DescribeInstanceInformation
+                  - ssm:ListCommandInvocations
+                Resource: '*'
+
+        - !If
+          - GrantSsm
+          - PolicyName: OpsPulseScopedSsmRunCommand
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: AllowlistedSsmDocumentsOnly
+                  Effect: Allow
+                  Action: [ssm:SendCommand]
+                  Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${SsmDocumentPrefix}*
+                - Sid: OnlyTaggedInstances
+                  Effect: Allow
+                  Action: [ssm:SendCommand]
+                  Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                  Condition:
+                    StringEquals:
+                      ssm:resourceTag/OpsPulseManaged: !Ref ManagedInstanceTagValue
+                - Sid: DenyUnallowlistedSsmDocs
+                  Effect: Deny
+                  Action: [ssm:SendCommand]
+                  Resource: '*'
+                  Condition:
+                    StringNotLike:
+                      ssm:DocumentName: !Sub '${SsmDocumentPrefix}*'
+          - !Ref AWS::NoValue
+
+Outputs:
+  RoleArn:
+    Description: ARN the OpsPulse platform assumes from its management account.
+    Value: !GetAtt OpsPulseCrossAccountRole.Arn
+  ExternalId:
+    Description: ExternalId to register with OpsPulse onboarding (treat as a secret).
+    Value: !Ref ExternalId

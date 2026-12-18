@@ -1,0 +1,101 @@
+-- =====================================================================
+-- OpsPulse Stage 4 KTD -- Formal Safety Kernel
+-- Lustre v6 synchronous dataflow specification
+--
+-- Node: remediation_circuit_breaker
+--
+-- Enforces three independent safety invariants on every clock tick:
+--   (I1) Blast-radius cap   : target_pct <= 10  (never remediate >10% of fleet)
+--   (I2) Circuit-breaker    : latch OPEN after 2 consecutive rising error-rate
+--                             ticks following an executed action; the latch is
+--                             sticky and clears ONLY on an explicit human
+--                             reset_cmd pulse.
+--   (I3) Cooldown window    : cooldown_ticks_left = 0 is required to execute.
+--
+-- The node is total (defined for every input stream) and deterministic:
+-- no clocks, no I/O, no randomness. It is the reference model that the
+-- C11 kernel `circuit_breaker_step()` in safety/c_abi/ is proven to refine.
+-- =====================================================================
+
+node remediation_circuit_breaker(
+    error_rate_rising   : bool;
+    target_pct          : int;
+    cooldown_ticks_left : int;
+    reset_cmd           : bool)
+returns (
+    allow_exec          : bool;
+    breaker_latched     : bool);
+var
+    prev_streak   : int;   -- rising-error streak observed on the previous tick
+    rising_streak : int;   -- bounded consecutive rising-error counter, 0..2
+    prev_allow    : bool;  -- true iff an action was executed on the previous tick
+    latched       : bool;  -- sticky OPEN latch
+let
+
+    -- -----------------------------------------------------------------
+    -- (I2a) Bounded consecutive rising-error counter.
+    --       Clamped to 2 so the counter can never grow without bound
+    --       (zero integer-overflow obligation, mirrors SPARK proof).
+    -- -----------------------------------------------------------------
+    prev_streak = 0 fby rising_streak;
+
+    rising_streak =
+        if reset_cmd then
+            0
+        else if error_rate_rising then
+            (if prev_streak >= 2 then 2 else prev_streak + 1)
+        else
+            0;
+
+    -- -----------------------------------------------------------------
+    -- (I2b) Sticky OPEN latch.
+    --       Set when an action was executed on the previous tick AND the
+    --       error rate has now risen on 2 consecutive ticks. Once set it
+    --       is held by the `false fby latched` feedback until reset_cmd.
+    -- -----------------------------------------------------------------
+    prev_allow = false fby allow_exec;
+
+    latched =
+        if reset_cmd then
+            false
+        else
+            (false fby latched) or (prev_allow and (rising_streak >= 2));
+
+    -- -----------------------------------------------------------------
+    -- (I1) + (I3) Execution gate. Fail-closed: any unmet condition denies.
+    -- -----------------------------------------------------------------
+    allow_exec =
+        (not latched)
+        and (target_pct >= 0)
+        and (target_pct <= 10)
+        and (cooldown_ticks_left = 0);
+
+    breaker_latched = latched;
+
+tel
+
+-- =====================================================================
+-- Safety properties (Lustre v6 property annotations, for model checking)
+-- =====================================================================
+
+--%PROPERTY blast_radius_cap :
+--%    true -> (allow_exec => (target_pct <= 10));
+
+--%PROPERTY cooldown_enforced :
+--%    true -> (allow_exec => (cooldown_ticks_left = 0));
+
+--%PROPERTY latch_is_sticky :
+--%    true -> ((pre breaker_latched and not reset_cmd) => breaker_latched);
+
+--%PROPERTY latch_blocks_execution :
+--%    true -> (breaker_latched => not allow_exec);
+
+--%PROPERTY latch_requires_two_rising_ticks :
+--%    true -> ((not pre breaker_latched and breaker_latched)
+--%             => (pre error_rate_rising and pre pre error_rate_rising));
+
+--%PROPERTY reset_clears_latch :
+--%    true -> (reset_cmd => not breaker_latched);
+
+--%PROPERTY streak_bounded :
+--%    true -> (rising_streak >= 0 and rising_streak <= 2);

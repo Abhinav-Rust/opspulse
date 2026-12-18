@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
-import { X, Terminal, CheckCircle2, Play, RefreshCw, Copy, Check, Sparkles } from 'lucide-react';
+import { X, Terminal, CheckCircle2, Play, RefreshCw, Copy, Check, Sparkles, ShieldCheck } from 'lucide-react';
 import type { IncidentAlert } from '../types';
+import {
+  SAFETY_KERNEL_GATE,
+  diagnoseIncident,
+  getApiMode,
+  remediateIncident,
+} from '../api/client';
 
 interface AutonomousTerminalModalProps {
   isOpen: boolean;
@@ -29,6 +35,9 @@ export const AutonomousTerminalModal: React.FC<AutonomousTerminalModalProps> = (
     const initialTimestamp = new Date().toISOString().substring(11, 19);
     setLogs([
       `[${initialTimestamp} UTC] [INIT] OpsPulse Autonomous SRE Agent v2.4 initialized.`,
+      `[${initialTimestamp} UTC] [SAFETY-GATE] Lustre Circuit Breaker + Ada/SPARK Policy armed (${SAFETY_KERNEL_GATE.policyVersion}).`,
+      `[${initialTimestamp} UTC] [SAFETY-GATE] Blast radius cap <= ${SAFETY_KERNEL_GATE.maxBlastRadiusPercent}% | prod-locked guard: ${SAFETY_KERNEL_GATE.protectedTag} | SSM allowlist: ${SAFETY_KERNEL_GATE.allowlistedDocuments.length} documents.`,
+      `[${initialTimestamp} UTC] [MODE] ${getApiMode() === 'live' ? 'Live OpsPulse API' : 'Demo Sandbox (no AWS resources changed)'}.`,
       `[${initialTimestamp} UTC] [TARGET] Incident ID: ${incident.id} | Target Service: ${incident.service}`,
       `[${initialTimestamp} UTC] [AUTH] Authenticated via AWS IAM Role: arn:aws:iam::aws-account-id:role/OpsPulseRemediationEngine`,
       `[${initialTimestamp} UTC] [READY] Ready to execute autonomous runbook. Click 'Run Execution' to start.`,
@@ -37,14 +46,51 @@ export const AutonomousTerminalModal: React.FC<AutonomousTerminalModalProps> = (
     setIsCompleted(false);
   }
 
-  const handleStartRunbook = () => {
+  const handleStartRunbook = async () => {
     if (!incident || isRunning || isCompleted) return;
 
     setIsRunning(true);
+    const stamp = () => new Date().toISOString().substring(11, 19);
+    const push = (line: string) => setLogs((prev) => [...prev, `[${stamp()} UTC] ${line}`]);
+
+    // Pre-execution Safety Kernel Gate: Lustre Circuit Breaker + Ada/SPARK Policy.
+    push(
+      `[SAFETY-GATE] Evaluating Lustre Circuit Breaker + Ada/SPARK Policy: <= ${SAFETY_KERNEL_GATE.maxBlastRadiusPercent}% blast radius, prod-locked guard (${SAFETY_KERNEL_GATE.protectedTag}), SSM allowlist...`,
+    );
+
+    // Live mode: ask the backend for a Bedrock diagnosis before dispatching.
+    if (getApiMode() === 'live') {
+      try {
+        const diagnosis = await diagnoseIncident(incident);
+        push(`[INFERENCE] ${diagnosis.modelId} (${diagnosis.source}) confidence ${Math.round(diagnosis.confidence * 100)}%.`);
+        push(`[ROOT-CAUSE] Root cause confirmed: ${diagnosis.rootCause}`);
+      } catch {
+        push('[INFERENCE] Live diagnosis unavailable — continuing with the local diagnostic record.');
+      }
+    }
+
+    // Safety-gated remediation dispatch (live SSM run command, or sandbox simulation).
+    try {
+      const result = await remediateIncident(incident);
+      const v = result.verdict;
+      push(
+        `[SAFETY-GATE] ${v.allowed ? 'APPROVED' : 'BLOCKED'} — blast radius ${v.blastRadiusPercent}% (cap ${SAFETY_KERNEL_GATE.maxBlastRadiusPercent}%), policy ${v.policyVersion}.`,
+      );
+      push(`[SAFETY-GATE] ${v.reason}`);
+      if (!v.allowed) {
+        push(`[BLOCKED] Violations: ${v.violations.join(', ') || 'none'} — no AWS resources were changed.`);
+        setIsRunning(false);
+        return;
+      }
+      push(`[AUDIT] ${result.status.toUpperCase()} | commandId: ${result.commandId ?? 'n/a'} | auditLogId: ${result.auditLogId}`);
+    } catch {
+      push('[SAFETY-GATE] Gate evaluation failed closed — remediation aborted, no AWS resources changed.');
+      setIsRunning(false);
+      return;
+    }
     const steps = [
       `[DIAGNOSTIC] Querying Amazon CloudWatch metric alarms for ${incident.service}...`,
       `[INFERENCE] Amazon Bedrock foundation model analyzing causal log stream...`,
-      `[ROOT-CAUSE] Root cause confirmed: ${incident.aiRootCause}`,
       `[SSM-DISPATCH] Invoking AWS Systems Manager Run Command: ${incident.awsCliCommand}`,
       `[CONTAINER-ORCH] Triggering healthy instance drain & graceful worker recycle...`,
       `[VERIFY] Polling target health check endpoint: GET /health (HTTP 200 OK received in 18ms)...`,
@@ -104,7 +150,8 @@ export const AutonomousTerminalModal: React.FC<AutonomousTerminalModalProps> = (
           </button>
         </div>
 
-        {/* Simulation Notice Banner - Wraps cleanly on all viewports, never truncated */}
+        {/* Execution Mode Banner — honest about sandbox vs. live backend */}
+        {getApiMode() === 'sandbox' && (
         <div className="border-b border-amber-500/20 bg-amber-500/10 px-3 sm:px-4 py-2 text-[11px] font-mono text-amber-300 flex flex-col xs:flex-row xs:items-center justify-between gap-1.5">
           <div className="flex items-start gap-1.5 min-w-0 flex-1">
             <Sparkles className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
@@ -112,6 +159,20 @@ export const AutonomousTerminalModal: React.FC<AutonomousTerminalModalProps> = (
           </div>
           <span className="self-start xs:self-auto shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
             Sandbox
+          </span>
+        </div>
+        )}
+
+        {/* Safety Kernel Gate — Lustre Circuit Breaker + Ada/SPARK Policy */}
+        <div className="border-b border-emerald-500/20 bg-emerald-500/10 px-3 sm:px-4 py-2 text-[11px] font-mono text-emerald-300 flex flex-col xs:flex-row xs:items-center justify-between gap-1.5">
+          <div className="flex items-start gap-1.5 min-w-0 flex-1">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
+            <span className="leading-snug break-words">
+              Safety Kernel Gate — Lustre Circuit Breaker + Ada/SPARK Policy: &lt;=10% blast radius, prod-locked guard, SSM allowlist
+            </span>
+          </div>
+          <span className="self-start xs:self-auto shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+            {SAFETY_KERNEL_GATE.policyVersion}
           </span>
         </div>
 
@@ -133,12 +194,18 @@ export const AutonomousTerminalModal: React.FC<AutonomousTerminalModalProps> = (
             const isRootCause = log.includes('[ROOT-CAUSE]');
             const isSuccess = log.includes('[COMPLETE]');
             const isCommand = log.includes('[SSM-DISPATCH]');
+            const isGate = log.includes('[SAFETY-GATE]');
+            const isBlocked = log.includes('[BLOCKED]');
             return (
               <div
                 key={index}
                 className={`leading-relaxed break-words [overflow-wrap:anywhere] ${
-                  isSuccess
+                  isBlocked
+                    ? 'text-rose-400 font-bold'
+                    : isSuccess
                     ? 'text-emerald-400 font-bold'
+                    : isGate
+                    ? 'text-emerald-300 font-semibold'
                     : isRootCause
                     ? 'text-amber-300 font-semibold'
                     : isCommand

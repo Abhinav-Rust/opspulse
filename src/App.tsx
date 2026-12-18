@@ -16,6 +16,7 @@ import { AboutModal } from './components/AboutModal';
 import { PrivacyModal } from './components/PrivacyModal';
 import { TermsModal } from './components/TermsModal';
 import { INITIAL_METRICS, INITIAL_NODES, INITIAL_INCIDENTS } from './data/mockData';
+import { getIncidents, getApiMode, type ApiMode } from './api/client';
 import type { TelemetryMetric, AwsServiceNode, IncidentAlert } from './types';
 import {
   LayoutDashboard,
@@ -34,6 +35,7 @@ export const App: React.FC = () => {
   const [metrics, setMetrics] = useState<TelemetryMetric[]>(INITIAL_METRICS);
   const [nodes] = useState<AwsServiceNode[]>(INITIAL_NODES);
   const [incidents, setIncidents] = useState<IncidentAlert[]>(INITIAL_INCIDENTS);
+  const [apiMode, setApiMode] = useState<ApiMode>(() => getApiMode());
   const [selectedIncident, setSelectedIncident] = useState<IncidentAlert | null>(null);
   const [terminalIncident, setTerminalIncident] = useState<IncidentAlert | null>(null);
 
@@ -107,6 +109,27 @@ export const App: React.FC = () => {
       }, 350);
     }
   };
+
+  // Live API hydration: only runs when VITE_OPSPULSE_API_URL is configured.
+  // When unset, getIncidents() resolves to the seeded Demo Sandbox feed and
+  // opspulse.in keeps behaving exactly as before.
+  useEffect(() => {
+    if (getApiMode() !== 'live') return;
+    let cancelled = false;
+    getIncidents()
+      .then((live) => {
+        if (cancelled || live.length === 0) return;
+        setIncidents(live);
+        setApiMode('live');
+      })
+      .catch(() => {
+        // Fail soft: stay on the Demo Sandbox feed rather than showing an error.
+        if (!cancelled) setApiMode('sandbox');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Real-time telemetry simulation loop
   useEffect(() => {
@@ -255,8 +278,16 @@ export const App: React.FC = () => {
                 <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white">
                   Live Autonomous Observability Console
                 </h2>
-                <span className="rounded-full bg-amber-50 dark:bg-amber-950/80 border border-amber-200 dark:border-amber-700/60 px-2.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400">
-                  Interactive Demo • Simulated Workload Telemetry
+                <span
+                  className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+                    apiMode === 'live'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/80 border-emerald-200 dark:border-emerald-700/60 text-emerald-700 dark:text-emerald-400'
+                      : 'bg-amber-50 dark:bg-amber-950/80 border-amber-200 dark:border-amber-700/60 text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {apiMode === 'live'
+                    ? 'Live API • Connected to OpsPulse Backend'
+                    : 'Interactive Demo • Simulated Workload Telemetry'}
                 </span>
                 <button
                   type="button"

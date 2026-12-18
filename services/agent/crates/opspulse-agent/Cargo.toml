@@ -1,0 +1,14 @@
+[package]
+name = "opspulse-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpsPulse autonomous remediation agent CLI gated by the formally verified safety kernel"
+
+[[bin]]
+name = "opspulse-agent"
+path = "src/main.rs"
+
+# Zero external dependencies: std-only, no network access required.
+[dependencies]
+safety-kernel = { path = "../safety-kernel" }
