@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Cloud: AWS Native](https://img.shields.io/badge/Cloud-AWS%20Native-orange.svg)](https://aws.amazon.com/)
-[![Hosting: AWS Amplify](https://img.shields.io/badge/Hosting-AWS-Amplify-cyan.svg)](https://www.opspulse.in)
+[![Hosting: AWS Amplify](https://img.shields.io/badge/Hosting-AWS%20Amplify-cyan.svg)](https://www.opspulse.in)
 [![Status: Prototype / In Development](https://img.shields.io/badge/Status-Prototype%20%2F%20In%20Development-emerald.svg)](https://www.opspulse.in)
 
 **OpsPulse Technologies** is an early-stage cloud software initiative founded in India in 2026 by Abhinav Sharma. We are building an autonomous cloud observability and incident remediation platform architected for Amazon Web Services (AWS).
